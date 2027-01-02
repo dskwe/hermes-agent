@@ -2,14 +2,15 @@
 
 Some models emit inline <think>...</think> blocks in content.  The agent strips
 them from the final response, but intermediate edits go out before that, so this
-mirrors the CLI's _stream_delta state machine; tag primitives are shared with
-``agent/think_scrubber.py`` so the progressive display matches the post-stream scrubber."""
+mirrors the CLI's _stream_delta state machine; tag primitives and the bounded
+mid-line hold are shared with ``agent/think_scrubber.py`` so the progressive
+display matches the post-stream scrubber."""
 
 from __future__ import annotations
 
 import logging
 
-from agent.think_scrubber import THINK_CLOSE_TAGS, THINK_OPEN_TAGS
+from agent.think_scrubber import THINK_CLOSE_TAGS, THINK_OPEN_TAGS, resolve_midline_hold
 from agent.think_scrubber import StreamingThinkScrubber as _Scrubber
 
 logger = logging.getLogger("gateway.stream_consumer")
@@ -58,15 +59,17 @@ class StreamThinkFilterMixin:
         buf = self._think_buffer + text
         self._think_buffer = ""
 
-        while buf:
+        while buf or self._pending_midline:
             if self._pending_midline:
                 pending = self._pending_midline + buf
-                pair = _Scrubber._find_earliest_closed_pair(_Scrubber(), pending)
-                if pair is None:
+                self._pending_midline = ""
+                resolved = resolve_midline_hold(pending)
+                if resolved is None:
                     self._pending_midline = pending
                     return
-                self._pending_midline = ""
-                buf = pending[pair[1]:]
+                visible, _hidden, buf = resolved
+                if visible:
+                    self._append_accumulated(visible)
                 continue
 
             # Case-insensitive: models emit <Think>, <THINKING>, …
@@ -82,30 +85,35 @@ class StreamThinkFilterMixin:
                     self._think_buffer = buf[-max_tag:] if len(buf) > max_tag else buf
                     return
             else:
+                # Same priorities as the agent scrubber: a closed pair anywhere is stripped (also
+                # when it lands whole in one delta), unless a block-boundary open comes first.
+                pair = _Scrubber._find_earliest_closed_pair(buf)
                 best_idx, best_len = self._earliest_open_tag(buf, lower_buf)
+                if pair is not None and (best_len == 0 or pair[0] <= best_idx):
+                    self._append_accumulated(buf[:pair[0]])
+                    buf = buf[pair[1]:]
+                    continue
                 if best_len:
                     self._append_accumulated(buf[:best_idx])
                     self._in_think_block = True
                     buf = buf[best_idx + best_len:]
                 else:
+                    any_open_idx, _ = _Scrubber._find_first_tag(buf, self._OPEN_THINK_TAGS)
+                    if any_open_idx != -1:
+                        # Open tag with no block boundary: hold it, bounded, like the agent scrubber.
+                        self._append_accumulated(buf[:any_open_idx])
+                        self._pending_midline = buf[any_open_idx:]
+                        buf = ""
+                        continue
                     # Hold back a partial open tag at the tail.
                     held_back = _Scrubber._max_partial_suffix(buf, self._OPEN_THINK_TAGS)
                     if held_back:
                         self._append_accumulated(buf[:-held_back])
                         self._think_buffer = buf[-held_back:]
                     else:
-                        complete_pair = _Scrubber._find_earliest_closed_pair(_Scrubber(), buf)
-                        if complete_pair is not None:
-                            self._append_accumulated(buf)
-                            return
-                        any_open_idx, _ = _Scrubber._find_first_tag(buf, self._OPEN_THINK_TAGS)
-                        if any_open_idx != -1:
-                            self._append_accumulated(buf[:any_open_idx])
-                            self._pending_midline = buf[any_open_idx:]
-                        else:
-                            # An orphan </think> (thinking-mode toggle dropped the open, or
-                            # incomplete upstream stripping) is noise.
-                            self._append_accumulated(self._strip_orphan_close_tags(buf))
+                        # An orphan </think> (thinking-mode toggle dropped the open, or
+                        # incomplete upstream stripping) is noise.
+                        self._append_accumulated(self._strip_orphan_close_tags(buf))
                     return
 
     @staticmethod
