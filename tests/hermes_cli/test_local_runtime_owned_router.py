@@ -204,3 +204,44 @@ def test_a_crashed_routers_empty_group_is_released_before_the_restart_backoff(mo
         assert registered_during_backoff == [False], "the empty group stayed registered through the backoff"
     finally:
         process_identity.release_process_groups([old.pid])
+
+
+def test_an_exhausted_budget_retires_the_supervisor_and_stops_its_surviving_children(monkeypatch, tmp_path):
+    """An exhausted watchdog budget retires the supervisor and stops its crashed router's children."""
+    from hermes_cli import process_identity
+    from hermes_cli.local_runtime import bootstrap, supervisor
+
+    monkeypatch.setattr(supervisor, "runtimes_root", lambda: tmp_path)
+    monkeypatch.setattr(bootstrap, "runtimes_root", lambda: tmp_path)
+    monkeypatch.setattr(supervisor, "_RESTART_BACKOFF_S", (0,))
+    sup = supervisor.LlamaServerSupervisor(tmp_path, tmp_path, port=59994)
+    sup._restarts = supervisor._MAX_CONSECUTIVE_RESTARTS
+    sup._last_healthy_at = None
+    receipt = tmp_path / "model.pid"
+    sup.proc = subprocess.Popen(  # detached-spawn: ok — test router stand-in; its group is killed below
+        [sys.executable, "-c",
+         "import subprocess, sys; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']);"
+         f" open({str(receipt)!r}, 'w').write(str(c.pid))"],
+        stdin=subprocess.DEVNULL, start_new_session=True)
+    process_identity.own_process_groups([sup.proc.pid])
+    pgid = sup.proc.pid
+    prev_supervisor = bootstrap._SUPERVISOR
+    prev_engine = bootstrap._SERVING_ENGINE
+    bootstrap._SUPERVISOR = sup
+    try:
+        sup.proc.wait(timeout=30)  # the router "crashed"; the model child is still in its group
+        model = psutil.Process(int(wait_until(lambda: receipt.exists() and receipt.read_text(encoding="utf-8"),
+                                              what="model child receipt")))
+        assert os.getpgid(model.pid) == pgid
+        sup._watch()
+        wait_until(lambda: pid_gone(model), timeout=10,
+                   what="exhausted watchdog budget to stop the crashed router's surviving model child")
+        assert pgid not in process_identity._supervised_pgids
+        assert bootstrap._SUPERVISOR is None
+        assert sup._stopping
+    finally:
+        bootstrap._SUPERVISOR = prev_supervisor
+        bootstrap._SERVING_ENGINE = prev_engine
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, 9)  # windows-footgun: ok — posix-marked test
+        process_identity.release_process_groups([pgid])
