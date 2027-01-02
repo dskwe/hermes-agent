@@ -332,9 +332,13 @@ class LlamaServerSupervisor:
             # An already-empty group is released now, not after the backoff: its number is free for
             # reuse meanwhile, and the survivor stop below would then signal a stranger's group.
             release_process_group_once_empty(proc.pid, proc=proc, timeout=0)
-            if (self._last_healthy_at is not None
-                    and time.monotonic() - self._last_healthy_at >= _RESTART_BUDGET_RESET_S):
-                self._restarts = 0
+            # A router that ran healthy for the budget period gets a fresh budget — once. The
+            # timestamp is spent here and rearmed only by a later health success, so every failed
+            # replacement counts against the same budget instead of resetting it again.
+            if self._last_healthy_at is not None:
+                if time.monotonic() - self._last_healthy_at >= _RESTART_BUDGET_RESET_S:
+                    self._restarts = 0
+                self._last_healthy_at = None
             if self._restarts >= _MAX_CONSECUTIVE_RESTARTS:
                 logger.error("llama-server restart limit reached after %s consecutive failures; giving up",
                              self._restarts)
