@@ -267,6 +267,44 @@ def test_repeated_startup_failures_after_a_stable_run_exhaust_the_restart_budget
     assert len(spawned) == supervisor._MAX_CONSECUTIVE_RESTARTS
 
 
+@pytest.mark.parametrize("change_during_backoff", ["port", "disabled"])
+def test_a_port_taken_or_the_runtime_disabled_during_the_backoff_is_not_respawned_onto(
+    tmp_path, monkeypatch, change_during_backoff
+):
+    from types import SimpleNamespace
+    from hermes_cli.local_runtime import bootstrap, supervisor
+
+    monkeypatch.setattr(supervisor, "runtimes_root", lambda: tmp_path)
+    monkeypatch.setattr(bootstrap, "runtimes_root", lambda: tmp_path)
+    monkeypatch.setattr(supervisor, "release_process_group_once_empty", lambda *a, **kw: True)
+    monkeypatch.setattr(supervisor, "stop_owned_group_survivors", lambda *a, **kw: True)
+    monkeypatch.setattr(supervisor, "_RESTART_BACKOFF_S", (0,))
+    sup = supervisor.LlamaServerSupervisor(tmp_path, tmp_path, port=59993)
+    sup.proc = SimpleNamespace(pid=101, poll=lambda: 1)
+    state = {"enabled": True, "occupied": False}
+    spawned = []
+
+    def spawn():
+        spawned.append(True)
+        sup._stopping = True
+
+    def wait_backoff(_seconds):
+        if change_during_backoff == "port":
+            state["occupied"] = True
+        else:
+            state["enabled"] = False
+        return False
+
+    monkeypatch.setattr(sup, "_spawn", spawn)
+    monkeypatch.setattr(sup, "_wait_health", lambda *a: None)
+    monkeypatch.setattr(sup, "_reap_orphaned_children", lambda: None)
+    monkeypatch.setattr(sup, "_runtime_enabled", lambda: state["enabled"])
+    monkeypatch.setattr(sup, "_port_is_occupied", lambda: state["occupied"])
+    monkeypatch.setattr(sup._stop_event, "wait", wait_backoff)
+    sup._watch()
+    assert spawned == []
+
+
 @pytest.mark.platforms("windows")
 def test_supervisor_reaps_owned_job_even_after_router_exit(tmp_path, monkeypatch):
     from types import SimpleNamespace
