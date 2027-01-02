@@ -5,15 +5,23 @@ opening ``<think>`` that arrives alone, so downstream state machines leak reason
 holds partial tags at delta boundaries until resolved; ``flush()`` releases held-back prose that
 was not a tag; ``reset()`` at the top of each turn. An open tag only starts a block at a block
 boundary (stream start / after a newline / whitespace-only line so far), so prose that *mentions*
-``<think>`` is not suppressed; closed pairs are always suppressed (intentional).
+``<think>`` is not suppressed; closed pairs are always suppressed (intentional). A mid-line open
+tag is held (bounded by ``MAX_MIDLINE_HOLD``) until its matching close arrives, an independent
+later pair proves it was prose, or the hold exceeds the limit and releases it as visible prose.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Tuple
 
-__all__ = ["THINK_CLOSE_TAGS", "THINK_OPEN_TAGS", "THINK_TAG_NAMES", "StreamingThinkScrubber"]
+__all__ = [
+    "MAX_MIDLINE_HOLD",
+    "THINK_CLOSE_TAGS",
+    "THINK_OPEN_TAGS",
+    "THINK_TAG_NAMES",
+    "StreamingThinkScrubber",
+    "resolve_midline_hold",
+]
 
 # The one list of model reasoning tag names. Every surface that hides reasoning (this scrubber,
 # the CLI stream filter, the gateway stream filter, the final-response regex stripper) binds to
@@ -28,12 +36,19 @@ THINK_TAG_NAMES: tuple[str, ...] = (
 THINK_OPEN_TAGS: tuple[str, ...] = tuple(f"<{name.lower()}>" for name in THINK_TAG_NAMES)
 THINK_CLOSE_TAGS: tuple[str, ...] = tuple(f"</{name.lower()}>" for name in THINK_TAG_NAMES)
 
+# Text held from a mid-line (non-boundary) opening tag is released as prose once it grows past
+# this much: a leaked reasoning block rarely runs that long, while an answer that merely mentions
+# the tag must not stay hidden until the end of the stream.
+MAX_MIDLINE_HOLD = 8192
+
 
 class StreamingThinkScrubber:
     """Stateful scrubber for streaming reasoning/thinking blocks.
 
     State: ``_in_block`` (inside an open block; text discarded), ``_buf`` (held-back partial-tag
-    tail), ``_last_emitted_ended_newline`` (True iff the last emission ended with ``\\n`` or nothing
+    tail), ``_pending_midline`` (bounded hold from a mid-line open tag until a close arrives, an
+    independent later pair appears, or ``MAX_MIDLINE_HOLD`` is exceeded),
+    ``_last_emitted_ended_newline`` (True iff the last emission ended with ``\\n`` or nothing
     was emitted yet — decides whether an open tag at buffer position 0 sits at a block boundary).
     """
 
@@ -42,7 +57,6 @@ class StreamingThinkScrubber:
     _CLOSE_TAGS: tuple[str, ...] = THINK_CLOSE_TAGS
     _ALL_TAGS: tuple[str, ...] = _OPEN_TAGS + _CLOSE_TAGS
     _MAX_TAG_LEN: int = max(len(tag) for tag in _ALL_TAGS)
-    _MAX_PENDING_MIDLINE_LEN = 8192
     # Orphan close tag plus trailing whitespace (matches _strip_think_blocks case 3).
     _ORPHAN_CLOSE_RE = re.compile(
         "(?:" + "|".join(re.escape(t) for t in _CLOSE_TAGS) + r")[ \t\n\r]*", re.IGNORECASE
@@ -77,22 +91,21 @@ class StreamingThinkScrubber:
         out: list[str] = []
         hidden: list[str] = []
 
-        while buf:
+        while buf or self._pending_midline:
             if self._pending_midline:
                 pending = self._pending_midline + buf
-                pair = self._find_earliest_closed_pair(pending)
-                if pair is None:
-                    if len(pending) > self._MAX_PENDING_MIDLINE_LEN:
-                        self._pending_midline = ""
-                        self._in_block = True
-                    else:
-                        self._pending_midline = pending
-                        break
-                else:
-                    self._pending_midline = ""
-                    hidden.append(pending[pending.index(">") + 1:pending.rindex("<", pair[0], pair[1])])
-                    buf = pending[pair[1]:]
-                    continue
+                self._pending_midline = ""
+                resolved = resolve_midline_hold(pending)
+                if resolved is None:
+                    self._pending_midline = pending
+                    break
+                visible, hidden_body, buf = resolved
+                if visible:
+                    # A mention released at the retention limit may still end in a split tag.
+                    self._emit(out, self._hold_partial(visible, self._ALL_TAGS) if not buf else visible)
+                if hidden_body:
+                    hidden.append(hidden_body)
+                continue
 
             if self._in_block:
                 close_idx, close_len = self._find_first_tag(buf, self._CLOSE_TAGS)
@@ -122,15 +135,13 @@ class StreamingThinkScrubber:
                 buf = buf[open_idx + open_len:]
                 continue
 
-            any_open_idx, any_open_len = self._find_first_tag(buf, self._OPEN_TAGS)
+            # Open tag with no block boundary: ambiguous until a close arrives — hold it, bounded.
+            any_open_idx, _ = self._find_first_tag(buf, self._OPEN_TAGS)
             if any_open_idx != -1:
                 self._emit(out, buf[:any_open_idx])
-                pending = buf[any_open_idx:]
-                if len(pending) > self._MAX_PENDING_MIDLINE_LEN:
-                    self._in_block = True
-                else:
-                    self._pending_midline = pending
-                break
+                self._pending_midline = buf[any_open_idx:]
+                buf = ""
+                continue
 
             # No resolvable tag: hold back any partial-tag prefix at the tail
             # so a tag split across deltas isn't missed, then emit the rest.
@@ -167,11 +178,12 @@ class StreamingThinkScrubber:
         hits = [(idx, len(tag)) for tag in tags if (idx := buf_lower.find(tag)) != -1]
         return min(hits) if hits else (-1, 0)
 
-    def _find_earliest_closed_pair(self, buf: str):
+    @staticmethod
+    def _find_earliest_closed_pair(buf: str) -> tuple[int, int] | None:
         """(start_idx, end_idx) of the earliest ``<tag>...</tag>`` pair (non-greedy, case-insensitive), else None."""
         buf_lower = buf.lower()
         pairs = []
-        for open_tag, close_tag in zip(self._OPEN_TAGS, self._CLOSE_TAGS):
+        for open_tag, close_tag in zip(StreamingThinkScrubber._OPEN_TAGS, StreamingThinkScrubber._CLOSE_TAGS):
             open_idx = buf_lower.find(open_tag)
             close_idx = buf_lower.find(close_tag, open_idx + len(open_tag)) if open_idx != -1 else -1
             if close_idx != -1:
@@ -215,3 +227,24 @@ class StreamingThinkScrubber:
     def _strip_orphan_close_tags(cls, text: str) -> str:
         """Remove close tags with no matching open (always noise) plus trailing whitespace."""
         return cls._ORPHAN_CLOSE_RE.sub("", text) if "</" in text else text
+
+
+def resolve_midline_hold(pending: str, max_len: int = MAX_MIDLINE_HOLD) -> tuple[str, str, str] | None:
+    """Resolve text held from a mid-line opening tag, or return ``None`` to keep holding it.
+
+    ``pending`` starts at the held opening tag. A closed pair starting at position 0 proves the
+    opening was leaked reasoning: returns ``("", body, rest)`` — the body is hidden and ``rest``
+    (text after the close) still needs the caller's normal filtering. A closed pair that starts
+    later is an independent pair, so the held opening was a prose mention: the prefix before the
+    pair is returned visible and the pair is left in ``rest`` for the caller's closed-pair rule.
+    No pair at all once ``pending`` exceeds ``max_len`` is also a mention: everything is visible.
+    Returns ``(visible, hidden, rest)``.
+    """
+    pair = StreamingThinkScrubber._find_earliest_closed_pair(pending)
+    if pair is None:
+        if len(pending) <= max_len:
+            return None
+        return pending, "", ""
+    if pair[0] == 0:
+        return "", pending[pending.index(">") + 1:pending.rindex("<", 0, pair[1])], pending[pair[1]:]
+    return pending[:pair[0]], "", pending[pair[0]:]
