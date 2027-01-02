@@ -261,9 +261,49 @@ unrelated or older `hermes` on a service's `PATH` cannot take precedence when
 that sibling entrypoint exists. `--in ~` selects the working directory; the
 explicit Bot Chat title is resolved in the target agent's session database.
 
+### The live reply-wait budget
+
+A live Bot Chat delivery — the target's chat is open, so the message runs as its next turn and the
+sender waits for that turn's reply — has a built-in wait per lane. Unset, each lane keeps its own:
+
+| Lane | Waits for the reply for |
+| --- | --- |
+| `peer dm` and `POST /api/sessions/{id}/chat` (the peer's gateway waits) | 300 seconds, then answers `queued`/`claimed` (the 202 shape) |
+| `peer run` / `POST /v1/runs` whose turn a live Bot Chat owns | no deadline: the run follows the chat's receipt until it settles or the run is stopped |
+| the local `message_agent` delivery process | up to 30 minutes, polled in 300-second windows that also check the owner is still there |
+
+Set `bot_mode.live_wait_seconds` to replace those with **one budget per delivery, spanning the
+queue wait and the reply wait together** — one deadline that starts when the waiter begins, not two
+independent timeouts. The setting is read by the process that waits: the peer's gateway for a peer
+DM or run, the sender's own profile for a local DM. Work that outlives the budget still settles
+its receipt, but the waiter has already exited, so the reply is stranded in a ticket nobody reads
+again — raise the knob when bot-to-bot turns routinely run longer than five minutes:
+
+```yaml
+bot_mode:
+  live_wait_seconds: 7200   # one deadline covering queue wait + reply wait
+```
+
+What changes when it is set:
+
+- The peer-DM routes wait the full budget instead of 300 seconds before answering `queued`.
+- A live-owned `/v1` run waits the budget; a turn still running past it ends the run as `failed`
+  with the reason `live_wait_expired` and the `delivery_id` — the chat keeps working and the reply
+  stays on that receipt. That is not a cancellation (which only a stop or a gateway shutdown
+  reports) and must not be resent.
+- The local DM runner's cap becomes the budget. Its poll windows stay at most 300 seconds, so a
+  target that disappears is still noticed within one window instead of holding the runner for the
+  whole budget.
+- `hermes peer dm` holds its HTTP connection for 600 seconds by default; once the **sending**
+  machine sets the knob, it waits the budget plus a one-minute margin instead, so a peer configured
+  with the same budget can still answer on the call. Set it on both machines for a long peer DM.
+
+The Desktop relay (cross-connection courier) keeps its own budgets — `bot_mode.turn_wait_seconds`,
+the 10-minute turn cap and the sender's reply wait described below — and does not read this setting.
+
 ### When a delivery fails: typed reasons
 
-A failed agent turn or relay delivery carries a machine-readable `reason` code alongside the human error text, end to end: the target gateway classifies the failure (`provider_auth_or_access`, `provider_quota_limit`, `provider_rate_limit`, `provider_server_error`, `context_overflow`, `missing_config`, `model_unavailable`, `runtime_offline`, `queued_expired`, `delivery_timeout`, `target_busy`, `unknown`), the Desktop forwards it, and the sending agent's completion notification is tagged `[reason: <code>]` ahead of the error text. A calling agent can branch on the code — "sign in again" vs "retry later" — instead of parsing provider prose. The Desktop's needs-attention badge uses the same codes.
+A failed agent turn or relay delivery carries a machine-readable `reason` code alongside the human error text, end to end: the target gateway classifies the failure (`provider_auth_or_access`, `provider_quota_limit`, `provider_rate_limit`, `provider_server_error`, `context_overflow`, `missing_config`, `model_unavailable`, `runtime_offline`, `queued_expired`, `delivery_timeout`, `live_wait_expired`, `target_busy`, `unknown`), the Desktop forwards it, and the sending agent's completion notification is tagged `[reason: <code>]` ahead of the error text. A calling agent can branch on the code — "sign in again" vs "retry later" — instead of parsing provider prose. The Desktop's needs-attention badge uses the same codes.
 
 ### Messaging across connected machines (the Desktop relay)
 
