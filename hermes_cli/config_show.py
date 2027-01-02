@@ -140,17 +140,21 @@ def _show_compression_section(config: dict[str, Any]) -> None:
 
 
 def _show_aux_overrides(config: dict[str, Any]) -> None:
-    aux_tasks = {"Vision": config.get('auxiliary', {}).get('vision', {})}
+    # Every per-task block under `auxiliary` can pin a provider/model (config_defaults.py
+    # "auxiliary"); block-level knobs next to them (transient_retries, free_only, ...) are not
+    # dicts and are skipped. "auto" + "" inherits the main model, so it is not an override.
+    aux_tasks = config.get('auxiliary', {})
     overrides = {
-        label: (t.get('provider', 'auto'), t.get('model', ''))
-        for label, t in aux_tasks.items()
-        if t.get('provider', 'auto') != 'auto' or t.get('model', '')}
+        task.replace('_', ' ').title(): (task_config.get('provider', 'auto'), task_config.get('model', ''))
+        for task, task_config in (aux_tasks.items() if isinstance(aux_tasks, dict) else ())
+        if isinstance(task_config, dict)
+        and (task_config.get('provider', 'auto') != 'auto' or task_config.get('model', ''))}
     if not overrides:
         return
     _section("Auxiliary Models (overrides)")
     for label, (prov, mdl) in overrides.items():
         parts = [f"provider={prov}"] + ([f"model={mdl}"] if mdl else [])
-        print(f"  {label:12s}  {', '.join(parts)}")
+        print(f"  {label:18s}  {', '.join(parts)}")
 
 
 def _show_skill_settings() -> None:
