@@ -890,6 +890,57 @@ def test_live_dm_wait_is_bounded_and_never_cancels_an_admission(tmp_path, monkey
     assert live.read_delivery_result(tmp_path, record["delivery_id"])["status"] == "queued"
 
 
+def test_live_dm_wait_configured_budget_keeps_bounded_owner_check_windows(tmp_path, monkeypatch, capsys):
+    """A set ``bot_mode.live_wait_seconds`` widens the deadline, never the poll window: every await
+    stays bounded by ``_LIVE_WAIT_SECONDS`` so the owner checks keep running inside the configured
+    wait (main a6509d6b8fd)."""
+    live, authority, record = _admitted_live_dm(tmp_path, monkeypatch, "3" * 32)
+    monkeypatch.setattr(bot_mode_dm, "_LIVE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(bot_mode_dm, "live_wait_seconds", lambda: 60.0)
+    windows: list[float] = []
+    real_await = live.await_delivery
+
+    def recording_await(home, delivery_id, timeout, **kwargs):
+        windows.append(timeout)
+        return real_await(home, delivery_id, timeout, **kwargs)
+
+    monkeypatch.setattr(live, "await_delivery", recording_await)
+    settling = threading.Timer(0.2, lambda: authority.settle(record["delivery_id"], status="settled", reply="PONG"))
+    settling.start()
+    try:
+        exit_code = bot_mode_dm._wait_live_dm(str(tmp_path), record["delivery_id"])
+    finally:
+        settling.join(timeout=2)
+    notice = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert (notice["status"], notice["reply"]) == ("settled", "PONG")
+    # The 60-second budget set the deadline; the reply landed 0.2s in, so no await ever needed more
+    # than one 0.05s window: a vanished owner is still noticed between windows, not after the budget.
+    assert len(windows) >= 2
+    assert max(windows) <= 0.05
+
+
+def test_live_dm_wait_configured_budget_releases_a_vanished_owner_within_two_windows(tmp_path, monkeypatch, capsys):
+    """With a 60-second budget configured, an authority that cannot be confirmed still releases the
+    runner after two windows with the do-not-resend pending notice — it never waits the whole
+    configured budget (main a6509d6b8fd)."""
+    live, _authority, record = _admitted_live_dm(tmp_path, monkeypatch, "4" * 32)
+    monkeypatch.setattr(bot_mode_dm, "_LIVE_WAIT_SECONDS", 0.02)
+    monkeypatch.setattr(bot_mode_dm, "live_wait_seconds", lambda: 60.0)
+
+    def lookup_fails(_home):
+        raise ValueError("profile authority is not ready")
+
+    monkeypatch.setattr(live, "find_canonical_live_owner", lookup_fails)
+    started = time.monotonic()
+    assert bot_mode_dm._wait_live_dm(str(tmp_path), record["delivery_id"]) == 0
+    assert time.monotonic() - started < 5
+    notice = json.loads(capsys.readouterr().out)
+    assert notice["status"] == "queued"
+    assert "Do not resend" in notice["detail"]
+    assert live.read_delivery_result(tmp_path, record["delivery_id"])["status"] == "queued"
+
+
 # ── plaintext tempfile lifecycle (peer stdin transport) ─────────────────────
 
 
