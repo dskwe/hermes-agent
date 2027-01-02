@@ -305,6 +305,54 @@ def test_a_port_taken_or_the_runtime_disabled_during_the_backoff_is_not_respawne
     assert spawned == []
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_watchdog_reads_the_booting_profiles_policy(tmp_path, monkeypatch, enabled):
+    from types import SimpleNamespace
+    from hermes_cli.local_runtime import bootstrap, supervisor
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = tmp_path / "home"
+    profile = home / "profiles" / "secondary"
+    profile.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        f"local_runtime:\n  enabled: {str(not enabled).lower()}\n",
+        encoding="utf-8",
+    )
+    (profile / "config.yaml").write_text(
+        f"local_runtime:\n  enabled: {str(enabled).lower()}\n",
+        encoding="utf-8",
+    )
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(supervisor, "runtimes_root", lambda: runtime_root)
+    monkeypatch.setattr(bootstrap, "runtimes_root", lambda: runtime_root)
+    monkeypatch.setattr(supervisor, "release_process_group_once_empty", lambda *a, **kw: True)
+    monkeypatch.setattr(supervisor, "stop_owned_group_survivors", lambda *a, **kw: True)
+    monkeypatch.setattr(supervisor, "_RESTART_BACKOFF_S", (0,))
+
+    token = set_hermes_home_override(profile)
+    try:
+        sup = supervisor.LlamaServerSupervisor(tmp_path, tmp_path, port=59992)
+    finally:
+        reset_hermes_home_override(token)
+
+    sup.proc = SimpleNamespace(pid=101, poll=lambda: 1)
+    spawned = []
+
+    def spawn():
+        spawned.append(True)
+        sup._stopping = True
+
+    monkeypatch.setattr(sup, "_spawn", spawn)
+    monkeypatch.setattr(sup, "_wait_health", lambda *a: None)
+    monkeypatch.setattr(sup, "_reap_orphaned_children", lambda: None)
+    monkeypatch.setattr(sup, "_port_is_occupied", lambda: False)
+    monkeypatch.setattr(sup._stop_event, "wait", lambda *a: False)
+    sup._watch()
+    assert len(spawned) == (1 if enabled else 0)
+
+
 @pytest.mark.platforms("windows")
 def test_supervisor_reaps_owned_job_even_after_router_exit(tmp_path, monkeypatch):
     from types import SimpleNamespace
