@@ -24,10 +24,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from hermes_cli.config_store import ConfigLayer, ConfigStore
 from hermes_cli.local_runtime.binaries import runtimes_root
 from hermes_cli.local_runtime.endpoint import child_query
 from hermes_cli.local_runtime.processes import server_child_env, spawn_server
 from hermes_cli.process_identity import release_process_group_once_empty, stop_owned_group_survivors
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +177,8 @@ class LlamaServerSupervisor:
         self.log_path = log_path or (self.models_dir.parent / "logs" / "llama-server.log")
         self.preset_path = preset_path
         self._restart_when_disabled = restart_when_disabled
+        # The policy reader is bound to the profile that booted this router (see _runtime_enabled).
+        self._config_store = ConfigStore.for_home(get_hermes_home())
         self.proc: subprocess.Popen | None = None
         self._job = None
         self.primary_model: str | None = None
@@ -383,11 +387,12 @@ class LlamaServerSupervisor:
             except Exception as exc:
                 logger.error("llama-server restart failed: %s", exc)
 
-    @staticmethod
-    def _runtime_enabled() -> bool:
-        from hermes_cli.config import load_config
-
-        section = (load_config() or {}).get("local_runtime") or {}
+    def _runtime_enabled(self) -> bool:
+        """Whether the profile that booted this router still enables the runtime, re-read on every
+        restart so a runtime switched off stays down. The store is bound at construction:
+        ``load_config()`` follows the context-local active profile, and a watchdog thread has no
+        scope, so it would consult the launch profile's policy for a router a named profile booted."""
+        section = (self._config_store.read(ConfigLayer.MERGED, readonly=True) or {}).get("local_runtime") or {}
         return isinstance(section, dict) and bool(section.get("enabled"))
 
     def _port_is_occupied(self) -> bool:
