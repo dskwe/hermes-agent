@@ -939,6 +939,43 @@ class TestFilterAndAccumulate:
         c._filter_and_accumulate("nk> world")
         assert c._accumulated == "hello  world"
 
+    @pytest.mark.parametrize("split_at", range(1, len("hello <think>SECRET</think> world")))
+    def test_every_partition_of_a_split_close_is_hidden(self, split_at):
+        text = "hello <think>SECRET</think> world"
+        c = _make_consumer()
+        c._filter_and_accumulate(text[:split_at])
+        c._filter_and_accumulate(text[split_at:])
+        c._flush_think_buffer()
+        assert c._accumulated == "hello  world"
+
+    def test_complete_inline_pair_in_one_delta_is_stripped(self):
+        c = _make_consumer()
+        c._filter_and_accumulate("a <think>secret</think> b")
+        assert c._accumulated == "a  b"
+
+    def test_long_prose_after_mention_is_released(self):
+        text = "Use the <think> element" + "x" * 9000
+        c = _make_consumer()
+        c._filter_and_accumulate(text)
+        c._flush_think_buffer()
+        assert c._accumulated == text
+
+    def test_long_prose_after_mention_is_released_incrementally(self):
+        text = "Use the <think> element" + "x" * 10000
+        c = _make_consumer()
+        c._filter_and_accumulate("Use the <think> element")
+        for _ in range(10):
+            c._filter_and_accumulate("x" * 1000)
+        c._flush_think_buffer()
+        assert c._accumulated == text
+
+    def test_independent_later_pair_keeps_prose_visible(self):
+        c = _make_consumer()
+        c._filter_and_accumulate("Use <think> in prose. ")
+        c._filter_and_accumulate("<thinking>reasoning</thinking> after")
+        c._flush_think_buffer()
+        assert c._accumulated == "Use <think> in prose.  after"
+
 
     def test_think_with_only_whitespace_before(self):
         """<think> preceded by only whitespace on its line is a boundary."""
