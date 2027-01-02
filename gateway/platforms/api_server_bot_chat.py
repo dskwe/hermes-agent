@@ -13,6 +13,7 @@ import logging
 from types import SimpleNamespace
 import uuid
 
+from bots import dm_delivery
 from gateway.platforms.api_server_store import authority_store
 from gateway.session_contract import SessionActor
 from persistence import AuthorityRefusal
@@ -169,8 +170,15 @@ async def admit_peer_turn(runner, session_id, message, author):
     return home, record
 
 
+def live_wait_budget() -> float:
+    """The gateway routes' reply-wait budget in seconds: ``bot_mode.live_wait_seconds`` when it is
+    set, else ``bots.dm_delivery._LIVE_WAIT_SECONDS`` (read at call time, so a test can shorten it)."""
+    budget = dm_delivery.live_wait_seconds()
+    return dm_delivery._LIVE_WAIT_SECONDS if budget is None else budget
+
+
 async def await_live_delivery(adapter, home, record, timeout, *, should_stop=None):
-    """Wait for a live Bot Chat receipt through whichever door admitted it: the authority FIFO
+    """Wait for the live Bot Chat receipt through whichever door admitted it: the authority FIFO
     (in-process waiter) or the legacy owner mailbox (``await_delivery_async``)."""
     authority = _authority(adapter.gateway_runner)
     if authority is not None and record.get('admission_id'):

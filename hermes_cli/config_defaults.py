@@ -1859,14 +1859,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Bot Mode cross-connection relay (bots/relay.py): envelopes queued by message_agent for
     # agents on other connections wait in an on-disk outbox until the Desktop drains them.
     "bot_mode": {
-        # Drain-time TTL (seconds): older envelopes are NOT delivered on drain; the sender gets an
-        # error reply (reason 'queued_expired') so a DM can't land hours late as a zombie. 0 = no
-        # drain-time expiry (the 6h stale-artifact sweep still applies).
+        # Drain-time TTL (seconds): older envelopes are NOT delivered on drain; the sender gets an error reply
+        # (reason 'queued_expired') so a DM can't land hours late as a zombie. 0 = no drain-time expiry (6h sweep applies).
         "envelope_ttl_seconds": 900,
-        # How long a second delivery into a busy target profile queues behind the current turn
-        # before failing with a structured 'target_busy' error. Deliveries are serialized per
-        # profile with a cross-process file lock.
+        # How long a second delivery into a busy target profile queues behind the current turn before failing
+        # with a structured 'target_busy' error. Deliveries are serialized per profile with a cross-process file lock.
         "turn_wait_seconds": 120,
+        # Single budget (seconds) for a live Bot Chat delivery: one deadline spanning queue wait AND reply wait; unset = per-lane built-ins.
+        "live_wait_seconds": None,
     },
     "code_execution": {  # execute_code settings (programmatic tool calls).
         # project = run in the session cwd with the active venv/conda python so project deps and

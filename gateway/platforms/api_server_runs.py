@@ -30,6 +30,8 @@ except ImportError:
     RequestKey = None  # type: ignore[assignment,misc]
 
 from agent.turn_failure_copy import classify_turn_outcome
+from bots.dm_delivery import live_wait_seconds
+from bots.failure_reasons import LIVE_WAIT_EXPIRED
 from gateway.platforms import api_server_drain
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
@@ -1149,9 +1151,21 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: dict[
 
     try:
         self._set_run_status(run_id, "running", delivery_id=delivery_id)
+        # Unset -> no deadline: the run follows the chat's receipt until it settles or /stop ends it.
+        # Set -> bot_mode.live_wait_seconds bounds that wait (one budget, see live_wait_seconds).
+        budget = live_wait_seconds()
         record = await await_live_delivery(
-            self, home, record, None, should_stop=lambda: run_id in self._stopping_run_ids)
+            self, home, record, budget, should_stop=lambda: run_id in self._stopping_run_ids)
         if record["status"] in ("queued", "claimed"):
+            if budget is not None and run_id not in self._stopping_run_ids:
+                # The configured wait lapsed while the owner was still working. That is not a
+                # cancellation: the chat keeps the turn and its reply stays on the retained receipt.
+                _finish("failed", completed=False, partial=False, interrupted=False,
+                        error=(f"bot_mode.live_wait_seconds ({budget:g}s) elapsed while the Bot Chat owner "
+                               f"was still working; the delivery stays claimed and its reply is kept under "
+                               f"delivery_id {delivery_id}. Do not resend."),
+                        reason=LIVE_WAIT_EXPIRED, delivery_id=delivery_id)
+                return
             _finish("cancelled", completed=False, partial=False, interrupted=True)
             return
         if record["status"] == "settled":

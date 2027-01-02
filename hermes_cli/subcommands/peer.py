@@ -42,6 +42,18 @@ def _peer_key_env(name: str) -> str:
     return f"HERMES_PEER_{name.upper().replace('-', '_')}_KEY"
 
 
+def _dm_timeout_s() -> float:
+    """The client's HTTP wait for one peer turn: ``DM_TIMEOUT_S``, or the sender's own
+    ``bot_mode.live_wait_seconds`` plus a margin once that is set, so a peer configured with the
+    same budget can still answer on this call instead of the socket timing out first."""
+    from bots.dm_delivery import _LIVE_WAIT_CALLER_MARGIN_SECONDS, live_wait_seconds
+
+    budget = live_wait_seconds()
+    if budget is None:
+        return DM_TIMEOUT_S
+    return max(DM_TIMEOUT_S, budget + _LIVE_WAIT_CALLER_MARGIN_SECONDS)
+
+
 def _load_peers() -> dict:
     from hermes_cli.config import load_config
 
@@ -73,7 +85,7 @@ def _peer_secret(name: str) -> str:
 
 def _request(
     url: str, key: str, *, method: str = "GET", body: dict | None = None,
-    timeout: int = LIST_TIMEOUT_S, headers: dict[str, str] | None = None) -> dict:
+    timeout: float = LIST_TIMEOUT_S, headers: dict[str, str] | None = None) -> dict:
     from hermes_cli.urllib_security import open_credentialed_url
     data = json.dumps(body).encode("utf-8") if body is not None else None
     request_headers = {
@@ -410,9 +422,10 @@ def _peer_dm(args, message: str, peer_name: str, profile: str | None, base: str,
     session_id = ""
     try:
         session_id = _ensure_bot_chat(base, key)
+        timeout = _dm_timeout_s()
         result = _request(
             f"{base}/api/sessions/{urllib.parse.quote(session_id, safe='')}/chat", key,
-            method="POST", body=_turn_body(message, message_key="message"), timeout=DM_TIMEOUT_S)
+            method="POST", body=_turn_body(message, message_key="message"), timeout=timeout)
     except RuntimeError as exc:
         print(f"Peer '{peer_name}': {sanitize_display_text(str(exc))}", file=sys.stderr)
         return 1
@@ -424,7 +437,7 @@ def _peer_dm(args, message: str, peer_name: str, profile: str | None, base: str,
         # connecting or sending, so the request never arrived and "could not reach" is the truth.
         if session_id and isinstance(exc, TimeoutError):
             print(f"Peer '{peer_name}' accepted the message but its turn is still running after "
-                  f"{DM_TIMEOUT_S}s: the message is already in its Bot Chat (session "
+                  f"{_dm_timeout_s():g}s: the message is already in its Bot Chat (session "
                   f"{sanitize_display_text(str(session_id))}) "
                   "and will be answered there. The reply cannot come back on this call. Do NOT resend.",
                   file=sys.stderr)

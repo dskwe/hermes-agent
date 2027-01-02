@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -46,11 +47,39 @@ _LIVE_WAIT_SECONDS = 300
 # A live owner may run a turn past one wait window, but each waiting runner holds ~46 MB and the
 # sender's notify slot: past this the runner reports pending (do not resend) and exits.
 _LIVE_WAIT_MAX_SECONDS = 30 * 60
+# Margin a caller's own HTTP wait keeps past ``bot_mode.live_wait_seconds`` when that is set, so the
+# waiting side's own "still pending" answer wins the race against the caller's socket timer.
+_LIVE_WAIT_CALLER_MARGIN_SECONDS = 60
 
 # '<peer>/<agent>' — peer names are lowercase (``hermes peer`` normalizes them).
 _PEER_TARGET_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,63})/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})$")
 # Same shape as ``bots.relay._HANDLE_RE`` (kept local: see import note above).
 _LOCAL_TARGET_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def live_wait_seconds() -> float | None:
+    """``bot_mode.live_wait_seconds``: the optional single live Bot Chat reply-wait budget, read lazily
+    from the waiting process's own configuration.
+
+    ``None`` when unset or invalid: every live-wait lane keeps its built-in budget (the gateway's
+    Bot Chat routes wait ``_LIVE_WAIT_SECONDS``; a ``/v1`` run driven by a live owner has no deadline;
+    this local runner caps at ``_LIVE_WAIT_MAX_SECONDS``, polled in ``_LIVE_WAIT_SECONDS`` windows).
+    When SET it is ONE budget spanning both legs of a live delivery — the target's queue wait and
+    its reply production — and every lane derives its deadline from it, so the lanes cannot drift.
+    Work that outlives it still settles its mailbox receipt after the waiter has exited; the
+    reply then reaches no one, which is why installations whose bot turns run long raise it.
+    """
+    # health: allow PLC0415 -- this module runs directly as the DM runner; top-level imports stay stdlib-only
+    from bots.relay import _bot_mode_cfg
+
+    val = _bot_mode_cfg("live_wait_seconds", loader="load_config")
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
 
 
 def _default_home() -> str:
@@ -529,9 +558,16 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
     from bots.live_delivery import await_delivery, cancel_queued_delivery, owner_holds_delivery
 
     deadline = time.monotonic() + _LIVE_WAIT_MAX_SECONDS
+    # A configured budget (``live_wait_seconds``) replaces the cap with one deadline, but the poll
+    # window stays bounded: the owner checks below only run between windows, and a vanished owner
+    # must not retain this runner and the sender's notify slot for the whole configured wait.
+    budget = live_wait_seconds()
+    if budget is not None:
+        deadline = time.monotonic() + budget
+    window = _LIVE_WAIT_SECONDS if budget is None else min(budget, _LIVE_WAIT_SECONDS)
     missed, unreachable = 0, False
     while True:
-        record = await_delivery(home, delivery_id, max(0.0, min(_LIVE_WAIT_SECONDS, deadline - time.monotonic())))
+        record = await_delivery(home, delivery_id, max(0.0, min(window, deadline - time.monotonic())))
         if record is None or record["status"] not in ("queued", "claimed") or time.monotonic() >= deadline:
             break
         try:

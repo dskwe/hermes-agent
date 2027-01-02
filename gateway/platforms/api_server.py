@@ -2868,9 +2868,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         mailbox through ``await_delivery_async``) until it settles or the local DM budget runs out;
         ``keepalive`` (async) is called every SSE keepalive interval so a streaming caller's proxy
         keeps the socket."""
-        from gateway.platforms.api_server_bot_chat import await_live_delivery
-        from bots.dm_delivery import _LIVE_WAIT_SECONDS
-        deadline = time.monotonic() + _LIVE_WAIT_SECONDS
+        from gateway.platforms.api_server_bot_chat import await_live_delivery, live_wait_budget
+        deadline = time.monotonic() + live_wait_budget()
         while record["status"] in ("queued", "claimed"):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
