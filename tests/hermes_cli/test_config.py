@@ -1899,3 +1899,43 @@ class TestCompatibleProvidersMalformedLegacyKey:
 
         assert names == ["legacy"]
         assert not [r for r in caplog.records if "custom_providers is a" in r.getMessage()]
+
+
+class TestShowAuxOverrides:
+    """``hermes config show`` lists every auxiliary task block that overrides the main model."""
+
+    def test_renders_all_configured_tasks(self, capsys):
+        from hermes_cli.config_show import _show_aux_overrides
+
+        _show_aux_overrides({
+            "auxiliary": {
+                # Block-level knobs that are not per-task overrides must be skipped, not rendered.
+                "transient_retries": 2,
+                "free_only": False,
+                "approval": {"provider": "openai", "model": "gpt-5"},
+                "review": {"provider": "auto", "model": "review-model"},
+                "goal_judge": {"provider": "anthropic", "model": "", "base_url": "https://x"},
+                "vision": {"provider": "auto", "model": ""},
+            }
+        })
+
+        output = capsys.readouterr().out
+        assert "Auxiliary Models (overrides)" in output
+        assert "Approval" in output
+        assert "provider=openai, model=gpt-5" in output
+        assert "Review" in output
+        assert "model=review-model" in output
+        assert "Goal Judge" in output
+        assert "provider=anthropic" in output
+        # Vision is on "auto" with no model: it inherits the main model, so it is not an override.
+        assert "Vision" not in output
+        assert "Transient" not in output
+        assert "Free Only" not in output
+
+    def test_silent_when_nothing_is_overridden(self, capsys):
+        from hermes_cli.config_show import _show_aux_overrides
+
+        _show_aux_overrides({"auxiliary": {"transient_retries": 2, "vision": {"provider": "auto", "model": ""}}})
+        _show_aux_overrides({})
+
+        assert capsys.readouterr().out == ""
