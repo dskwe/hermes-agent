@@ -232,6 +232,41 @@ def test_forced_supervisor_restarts_even_when_runtime_is_disabled(tmp_path, monk
     assert exercise(True) == [True]
 
 
+def test_repeated_startup_failures_after_a_stable_run_exhaust_the_restart_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli.local_runtime import bootstrap, supervisor
+
+    monkeypatch.setattr(supervisor, "runtimes_root", lambda: tmp_path)
+    monkeypatch.setattr(bootstrap, "runtimes_root", lambda: tmp_path)
+    monkeypatch.setattr(supervisor, "release_process_group_once_empty", lambda *a, **kw: True)
+    monkeypatch.setattr(supervisor, "stop_owned_group_survivors", lambda *a, **kw: True)
+    monkeypatch.setattr(supervisor, "_RESTART_BACKOFF_S", (0,))
+    sup = supervisor.LlamaServerSupervisor(tmp_path, tmp_path, port=59994)
+    sup._last_healthy_at = time.monotonic() - supervisor._RESTART_BUDGET_RESET_S - 1
+    next_pid = iter(range(200, 300))
+    sup.proc = SimpleNamespace(pid=next(next_pid), poll=lambda: 1)
+    spawned = []
+
+    def spawn():
+        spawned.append(True)
+        if len(spawned) > 50:
+            sup._stopping = True
+            return
+        sup.proc = SimpleNamespace(pid=next(next_pid), poll=lambda: 1)
+
+    def fail_health(*_args):
+        raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(sup, "_spawn", spawn)
+    monkeypatch.setattr(sup, "_wait_health", fail_health)
+    monkeypatch.setattr(sup, "_reap_orphaned_children", lambda: None)
+    monkeypatch.setattr(sup, "_port_is_occupied", lambda: False)
+    monkeypatch.setattr(sup, "_runtime_enabled", lambda: True)
+    monkeypatch.setattr(sup._stop_event, "wait", lambda *a: False)
+    sup._watch()
+    assert len(spawned) == supervisor._MAX_CONSECUTIVE_RESTARTS
+
+
 @pytest.mark.platforms("windows")
 def test_supervisor_reaps_owned_job_even_after_router_exit(tmp_path, monkeypatch):
     from types import SimpleNamespace
