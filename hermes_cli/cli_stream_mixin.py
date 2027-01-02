@@ -19,7 +19,8 @@ from pathlib import Path
 from rich.markup import escape as _escape
 
 from agent.i18n import t
-from agent.think_scrubber import THINK_CLOSE_TAGS, THINK_OPEN_TAGS
+from agent.think_scrubber import THINK_CLOSE_TAGS, THINK_OPEN_TAGS, resolve_midline_hold
+from agent.think_scrubber import StreamingThinkScrubber as _Scrubber
 from hermes_cli.cli_stream_output import worker_output
 
 # Model-generated reasoning tags: suppressed during streaming (they'd display as raw XML;
@@ -27,6 +28,12 @@ from hermes_cli.cli_stream_output import worker_output
 _OPEN_TAGS = THINK_OPEN_TAGS
 _CLOSE_TAGS = THINK_CLOSE_TAGS
 _MAX_CLOSE_TAG_LEN = max(len(t) for t in _CLOSE_TAGS)
+
+
+def _first_open_tag_idx(text_lower: str) -> int:
+    """Return the earliest index of any open reasoning tag in *text_lower*, or -1."""
+    hits = [idx for tag in _OPEN_TAGS if (idx := text_lower.find(tag.lower())) != -1]
+    return min(hits) if hits else -1
 
 # Ordered (prefix, catalog key) rows for _slow_command_status — first match wins; the key is
 # resolved through t() at call time so the active language applies.
@@ -415,6 +422,9 @@ class CLIStreamMixin:
             return
         self._stream_started = True
         self._stream_prefilt = getattr(self, "_stream_prefilt", "") + text
+        if getattr(self, "_stream_midline_hold", ""):
+            self._resolve_midline_hold()
+            return
 
         # Open tags only count at a "block boundary" (stream start / after a newline plus
         # optional whitespace) so prose that *mentions* a tag — "(/think not producing
@@ -449,14 +459,12 @@ class CLIStreamMixin:
                     break
 
             if not getattr(self, "_in_reasoning_block", False):
+                if self._take_midline_open(prefilt_lower):
+                    return
+
                 # Hold back a possible partial open tag at the end (case-insensitive).
-                safe = self._stream_prefilt
-                for tag in _OPEN_TAGS:
-                    tag_lower = tag.lower()
-                    for i in range(1, len(tag)):
-                        if prefilt_lower.endswith(tag_lower[:i]):
-                            safe = self._stream_prefilt[:-i]
-                            break
+                held_back = _Scrubber._max_partial_suffix(self._stream_prefilt, _OPEN_TAGS)
+                safe = self._stream_prefilt[:-held_back] if held_back else self._stream_prefilt
                 if safe:
                     self._emit_stream_text(safe)
                     self._stream_last_was_newline = safe.endswith("\n")
@@ -487,6 +495,42 @@ class CLIStreamMixin:
                     self._stream_reasoning_delta(self._stream_prefilt[:-_MAX_CLOSE_TAG_LEN])
                 self._stream_prefilt = self._stream_prefilt[-_MAX_CLOSE_TAG_LEN:]
             return
+
+    def _take_midline_open(self, prefilt_lower: str) -> bool:
+        """Hold an open tag that sits at no block boundary; True when the delta went into the hold.
+
+        The opening is ambiguous until a close arrives, so the text is held (bounded, shared with
+        the agent/gateway filters) instead of leaking a split-close block.
+        """
+        midline_idx = _first_open_tag_idx(prefilt_lower)
+        if midline_idx == -1:
+            return False
+        preceding = self._stream_prefilt[:midline_idx]
+        if preceding:
+            self._emit_stream_text(preceding)
+            self._stream_last_was_newline = preceding.endswith("\n")
+        self._stream_midline_hold = self._stream_prefilt[midline_idx:]
+        self._stream_prefilt = ""
+        self._resolve_midline_hold()
+        return True
+
+    def _resolve_midline_hold(self) -> None:
+        """Fold the new text into the mid-line hold and release it once it resolves (see ``resolve_midline_hold``)."""
+        pending = getattr(self, "_stream_midline_hold", "") + self._stream_prefilt
+        self._stream_prefilt = ""
+        resolved = resolve_midline_hold(pending)
+        if resolved is None:
+            self._stream_midline_hold = pending
+            return
+        self._stream_midline_hold = ""
+        visible, hidden, rest = resolved
+        if visible:
+            self._emit_stream_text(visible)
+            self._stream_last_was_newline = visible.endswith("\n")
+        if hidden and self.show_reasoning:
+            self._stream_reasoning_delta(hidden)
+        if rest:
+            self._stream_delta(rest)
 
     def _emit_stream_line(self, printed_line: str, *, source_row: str | None = None) -> None:
         """Print one response line with the skin's true-color text escape (if any).
@@ -656,6 +700,11 @@ class CLIStreamMixin:
         """``_flush_stream``'s body; the caller holds the stream output lock (``seal_worker``'s owed flush)."""
         from agent.markdown_tables import is_table_divider, looks_like_table_row
         from cli import _ACCENT, _RST, _cprint
+        # A held mid-line opening that never closed was a prose mention: release it.
+        held = getattr(self, "_stream_midline_hold", "")
+        if held:
+            self._stream_midline_hold = ""
+            self._emit_stream_text(held)
         # Still inside a "reasoning block" at end-of-stream = false positive (the model
         # mentioned a tag in prose and never closed it): recover the buffer as regular text.
         if getattr(self, "_in_reasoning_block", False) and getattr(self, "_stream_prefilt", ""):
@@ -715,6 +764,7 @@ class CLIStreamMixin:
         self._stream_box_opened = False
         self._stream_text_ansi = ""
         self._stream_prefilt = ""
+        self._stream_midline_hold = ""
         self._in_reasoning_block = False
         self._stream_last_was_newline = True
         self._reasoning_box_opened = False
