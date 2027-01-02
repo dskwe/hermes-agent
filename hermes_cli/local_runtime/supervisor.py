@@ -346,14 +346,6 @@ class LlamaServerSupervisor:
                 # the process-wide slot is released, and a later explicit start looks again.
                 retire_supervisor(self)
                 return
-            if not self._restart_when_disabled and not self._runtime_enabled():
-                logger.info("local runtime disabled; not restarting llama-server")
-                retire_supervisor(self)
-                return
-            if self._port_is_occupied():
-                logger.warning("port %s is already in use; not restarting llama-server", self.port)
-                retire_supervisor(self)
-                return
             backoff = _RESTART_BACKOFF_S[min(self._restarts, len(_RESTART_BACKOFF_S) - 1)]
             logger.warning("llama-server exited rc=%s; restart #%s in %ss", rc, self._restarts + 1, backoff)
             if self._stop_event.wait(backoff):
@@ -369,6 +361,16 @@ class LlamaServerSupervisor:
                         return
                     if held is False:
                         continue
+                    # Decided here, not before the backoff: the runtime may have been switched off
+                    # and the port taken by another process during the backoff and the lock wait.
+                    if not self._restart_when_disabled and not self._runtime_enabled():
+                        logger.info("local runtime disabled; not restarting llama-server")
+                        retire_supervisor(self)
+                        return
+                    if self._port_is_occupied():
+                        logger.warning("port %s is already in use; not restarting llama-server", self.port)
+                        retire_supervisor(self)
+                        return
                     # The crashed router's group: stop what is left of it and release its number
                     # before the replacement registers its own (survivors stay covered).
                     stop_owned_group_survivors(proc.pid, proc=proc)
