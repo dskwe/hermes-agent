@@ -18,6 +18,7 @@ def _make_cli_stub():
     cli._stream_started = False
     cli._stream_box_opened = False
     cli._stream_prefilt = ""
+    cli._stream_midline_hold = ""
     cli._in_reasoning_block = False
     cli._reasoning_stream_started = False
     cli._reasoning_box_opened = False
@@ -38,6 +39,9 @@ def _make_cli_stub():
         cli._reasoning_emitted.append(text)
     cli._stream_reasoning_delta = mock_reasoning
 
+    cli._held_status_lines = []
+    cli._release_held_status_lines = lambda: None
+
     return cli
 
 
@@ -46,6 +50,9 @@ class TestThinkTagInProse:
 
     def test_think_tag_mid_sentence(self):
         """'(/think not producing <think> tags)' should pass through."""
+        import shutil
+        from unittest.mock import patch
+
         cli = _make_cli_stub()
         tokens = [
             "  1. Fix reasoning mode in eval ",
@@ -57,6 +64,13 @@ class TestThinkTagInProse:
         for t in tokens:
             cli._stream_delta(t)
         assert not cli._in_reasoning_block, "<think> in prose should not enter reasoning block"
+        # The mention is held (bounded) until it proves not to be a reasoning block, then
+        # released as prose at flush.
+        cli._stream_box_opened = True
+        cli._close_reasoning_box = lambda: None
+        with patch.object(shutil, "get_terminal_size", return_value=os.terminal_size((80, 24))):
+            with patch("cli._cprint"):
+                cli._flush_stream()
         full = "".join(cli._emitted)
         assert "<think>" in full, "The literal <think> tag should be in the emitted text"
         assert "Launch production" in full
@@ -111,6 +125,44 @@ class TestRealReasoningBlock:
         full = "".join(cli._emitted)
         assert full == "Visible answer"
         assert "hidden reasoning" not in full
+
+
+class TestMidlineThinkHold:
+    """Mid-line opening tags are held until their close resolves (or flushed as prose)."""
+
+    def test_split_close_midline_block_is_hidden(self):
+        cli = _make_cli_stub()
+        cli._stream_delta("Some prose <think>SECRET</thi")
+        cli._stream_delta("nk> more")
+        emitted = "".join(cli._emitted)
+        assert emitted == "Some prose  more"
+        assert "SECRET" not in emitted
+
+    def test_split_close_midline_block_routes_to_reasoning_when_shown(self):
+        cli = _make_cli_stub()
+        cli.show_reasoning = True
+        cli._stream_delta("Some prose <think>SECRET</thi")
+        cli._stream_delta("nk> more")
+        emitted = "".join(cli._emitted)
+        reasoning = "".join(cli._reasoning_emitted)
+        assert emitted == "Some prose  more"
+        assert "SECRET" in reasoning
+        assert "SECRET" not in emitted
+
+    def test_split_open_tag_at_stream_start_is_still_a_block(self):
+        """A tag split inside its name still opens a block at a boundary (partial tail held back)."""
+        cli = _make_cli_stub()
+        cli._stream_delta("<thi")
+        assert "".join(cli._emitted) == ""
+        cli._stream_delta("nk>reasoning</think>Visible")
+        assert "".join(cli._emitted) == "Visible"
+
+    def test_independent_later_pair_keeps_prose_visible(self):
+        cli = _make_cli_stub()
+        cli._stream_delta("Use <think> in prose. ")
+        cli._stream_delta("<thinking>reasoning</thinking> after")
+        assert "".join(cli._emitted) == "Use <think> in prose.  after"
+        assert "reasoning" not in "".join(cli._emitted)
 
 
 class TestFlushRecovery:
