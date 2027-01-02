@@ -58,6 +58,17 @@ class TestOrphanClose:
 class TestPartialTagsAcrossDeltas:
     """Partial tags at delta boundaries must be held back, not emitted raw."""
 
+    def test_split_open_tag_not_at_boundary(self) -> None:
+        """Mid-line split '<' + 'think>X</think>' is a closed pair.
+
+        Closed pairs are always stripped (matching
+        ``_strip_think_blocks`` case 1), even without a block
+        boundary — a closed pair is an intentional bounded construct.
+        """
+        s = StreamingThinkScrubber()
+        out = _drive(s, ["word<", "think>prose</think>more"])
+        assert out == "wordmore"
+
     def test_split_close_after_midline_open_is_hidden(self) -> None:
         s = StreamingThinkScrubber()
         assert _drive(s, ["hello <think>SECRET</thi", "nk> world"]) == "hello  world"
@@ -66,6 +77,39 @@ class TestPartialTagsAcrossDeltas:
         s = StreamingThinkScrubber()
         assert s.feed("hello <think>prose mention") == "hello "
         assert s.flush() == "<think>prose mention"
+
+
+class TestMidlineOpenHold:
+    """Bounded mid-line open hold: split closes stay hidden, long mentions release, independent pairs stay visible."""
+
+    @pytest.mark.parametrize("split_at", range(1, len("hello <think>SECRET</think> world")))
+    def test_every_partition_of_a_split_close_is_hidden(self, split_at: int) -> None:
+        text = "hello <think>SECRET</think> world"
+        s = StreamingThinkScrubber()
+        assert _drive(s, [text[:split_at], text[split_at:]]) == "hello  world"
+
+    def test_long_prose_after_mention_is_released_in_one_delta(self) -> None:
+        s = StreamingThinkScrubber()
+        text = "Use the <think> element" + "x" * 9000
+        out = _drive(s, [text])
+        assert out == text
+        assert s.last_hidden == ""
+
+    def test_long_prose_after_mention_is_released_incrementally(self) -> None:
+        s = StreamingThinkScrubber()
+        text = "Use the <think> element" + "x" * 10000
+        deltas = ["Use the <think> element"] + ["x" * 1000] * 10
+        assert _drive(s, deltas) == text
+
+    def test_independent_later_pair_keeps_prose_visible(self) -> None:
+        s = StreamingThinkScrubber()
+        out1 = s.feed("Use <think> in prose. ")
+        assert out1 == "Use "
+        out2 = s.feed("<thinking>reasoning</thinking> after")
+        assert out2 == "<think> in prose.  after"
+        assert s.last_hidden == "reasoning"
+        assert s.flush() == ""
+        assert out1 + out2 == "Use <think> in prose.  after"
 
 class TestTheMiniMaxScenario:
     """The exact pattern run_agent per-delta regex strip breaks."""
