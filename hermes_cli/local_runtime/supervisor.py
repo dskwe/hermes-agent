@@ -342,12 +342,17 @@ class LlamaServerSupervisor:
             if self._restarts >= _MAX_CONSECUTIVE_RESTARTS:
                 logger.error("llama-server restart limit reached after %s consecutive failures; giving up",
                              self._restarts)
+                # Terminal exits retire the supervisor: its crashed router's leftovers are stopped,
+                # the process-wide slot is released, and a later explicit start looks again.
+                retire_supervisor(self)
                 return
             if not self._restart_when_disabled and not self._runtime_enabled():
                 logger.info("local runtime disabled; not restarting llama-server")
+                retire_supervisor(self)
                 return
             if self._port_is_occupied():
                 logger.warning("port %s is already in use; not restarting llama-server", self.port)
+                retire_supervisor(self)
                 return
             backoff = _RESTART_BACKOFF_S[min(self._restarts, len(_RESTART_BACKOFF_S) - 1)]
             logger.warning("llama-server exited rc=%s; restart #%s in %ss", rc, self._restarts + 1, backoff)
